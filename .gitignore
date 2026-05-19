@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.pyo
+downloads/
+.env
+.video_downloader_settings.json
+.DS_Store
