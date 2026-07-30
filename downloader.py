@@ -2,16 +2,21 @@ import os
 import re
 import json
 import queue
+import secrets
 import threading
 import webbrowser
 import uuid
+from datetime import timedelta
 from pathlib import Path
 from functools import wraps
 
 import yt_dlp
-from flask import Flask, Response, request, jsonify, render_template_string, send_file
+from flask import (Flask, Response, request, jsonify, render_template_string,
+                    send_file, session, redirect, url_for)
 
 app = Flask(__name__)
+app.secret_key = os.getenv("SECRET_KEY", secrets.token_hex(32))
+app.permanent_session_lifetime = timedelta(days=30)
 
 # ── Server mode (set SERVER_MODE=1 env var on VPS) ──
 SERVER_MODE  = os.getenv("SERVER_MODE", "0") == "1"
@@ -27,14 +32,58 @@ _pq: queue.Queue = queue.Queue()
 _cancel = threading.Event()
 
 
+LOGIN_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Sign in - VideoGet</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#0c0c12;color:#eee;display:flex;
+     align-items:center;justify-content:center;height:100vh;margin:0}
+form{background:#1a1a27;padding:2rem;border-radius:12px;border:1px solid #24243a;width:280px}
+h1{font-size:1.2rem;margin:0 0 1rem}
+input{width:100%;box-sizing:border-box;padding:.6rem;margin-bottom:.75rem;border-radius:6px;
+      border:1px solid #333;background:#0c0c12;color:#eee}
+button{width:100%;padding:.6rem;border-radius:6px;border:none;background:#4f7cff;
+       color:#fff;font-weight:600;cursor:pointer}
+.err{color:#ff6b6b;font-size:.85rem;margin-bottom:.75rem}
+</style></head><body>
+<form method="POST">
+<h1>VideoGet Sign in</h1>
+{% if error %}<div class="err">{{ error }}</div>{% endif %}
+<input type="text" name="username" placeholder="Username" autofocus required>
+<input type="password" name="password" placeholder="Password" required>
+<button type="submit">Sign In</button>
+</form></body></html>"""
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if not AUTH_USER:
+        return redirect(url_for("index"))
+    error = None
+    if request.method == "POST":
+        if request.form.get("username") == AUTH_USER and request.form.get("password") == AUTH_PASS:
+            session.clear()
+            session.permanent = True
+            session["authenticated"] = True
+            return redirect(url_for("index"))
+        error = "Invalid username or password"
+    return render_template_string(LOGIN_HTML, error=error)
+
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+
 def require_auth(f):
     @wraps(f)
     def decorated(*args, **kwargs):
-        if AUTH_USER:
-            auth = request.authorization
-            if not auth or auth.username != AUTH_USER or auth.password != AUTH_PASS:
-                return Response("Unauthorized", 401,
-                                {"WWW-Authenticate": 'Basic realm="VideoGet"'})
+        if AUTH_USER and not session.get("authenticated"):
+            if request.method == "GET" and request.path not in ("/progress",):
+                return redirect(url_for("login"))
+            return jsonify({"error": "unauthorized"}), 401
         return f(*args, **kwargs)
     return decorated
 
