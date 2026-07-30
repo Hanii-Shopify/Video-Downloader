@@ -12,6 +12,6 @@ services:
       - key: AUTH_USER
         value: admin
       - key: AUTH_PASS
-        generateValue: true
+        sync: false
       - key: SECRET_KEY
         generateValue: true
