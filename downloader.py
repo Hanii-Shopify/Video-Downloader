@@ -35,25 +35,76 @@ _cancel = threading.Event()
 LOGIN_HTML = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Sign in - VideoGet</title>
+<title>Sign in · VideoGet</title>
 <style>
-body{font-family:system-ui,sans-serif;background:#0c0c12;color:#eee;display:flex;
-     align-items:center;justify-content:center;height:100vh;margin:0}
-form{background:#1a1a27;padding:2rem;border-radius:12px;border:1px solid #24243a;width:280px}
-h1{font-size:1.2rem;margin:0 0 1rem}
-input{width:100%;box-sizing:border-box;padding:.6rem;margin-bottom:.75rem;border-radius:6px;
-      border:1px solid #333;background:#0c0c12;color:#eee}
-button{width:100%;padding:.6rem;border-radius:6px;border:none;background:#4f7cff;
-       color:#fff;font-weight:600;cursor:pointer}
-.err{color:#ff6b6b;font-size:.85rem;margin-bottom:.75rem}
+:root{
+  --bg:#0c0c12;--surf:#13131c;--card:#1a1a27;--border:#24243a;
+  --red:#e8394a;--orange:#ff8c00;--text:#eeeef8;--sub:#9090b8;--muted:#50507a;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{
+  background:radial-gradient(circle at 50% 0%,#1a1424 0%,var(--bg) 55%);
+  color:var(--text);font-family:'Segoe UI',system-ui,sans-serif;
+  min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;
+}
+.card{
+  background:var(--card);border:1px solid var(--border);border-radius:18px;
+  width:100%;max-width:340px;padding:36px 32px;
+  box-shadow:0 20px 60px rgba(0,0,0,.45);
+}
+.logo{display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:6px}
+.logo span{
+  font-size:1.4rem;font-weight:800;
+  background:linear-gradient(135deg,var(--red),var(--orange));
+  -webkit-background-clip:text;-webkit-text-fill-color:transparent;
+}
+.tagline{text-align:center;color:var(--sub);font-size:0.82rem;margin-bottom:28px}
+label{display:block;font-size:0.75rem;font-weight:700;color:var(--muted);
+      text-transform:uppercase;letter-spacing:.06em;margin-bottom:6px}
+.field{margin-bottom:16px}
+input{
+  width:100%;padding:11px 14px;border-radius:10px;font-size:0.95rem;
+  border:1.5px solid var(--border);background:#0f0f1a;color:var(--text);
+  outline:none;transition:border-color .2s;
+}
+input:focus{border-color:var(--red)}
+input::placeholder{color:var(--muted)}
+button{
+  width:100%;margin-top:8px;padding:12px;border-radius:10px;border:none;
+  background:linear-gradient(135deg,var(--red),#c0203a);color:#fff;
+  font-size:0.95rem;font-weight:700;cursor:pointer;transition:opacity .15s,transform .1s;
+}
+button:hover{opacity:.9;transform:translateY(-1px)}
+button:active{transform:none}
+.err{
+  background:rgba(232,57,74,.12);border:1px solid rgba(232,57,74,.35);color:#ff8a95;
+  font-size:0.82rem;padding:9px 12px;border-radius:8px;margin-bottom:16px;text-align:center;
+}
 </style></head><body>
-<form method="POST">
-<h1>VideoGet Sign in</h1>
-{% if error %}<div class="err">{{ error }}</div>{% endif %}
-<input type="text" name="username" placeholder="Username" autofocus required>
-<input type="password" name="password" placeholder="Password" required>
-<button type="submit">Sign In</button>
-</form></body></html>"""
+<form class="card" method="POST" autocomplete="on">
+  <div class="logo">
+    <svg width="30" height="30" viewBox="0 0 28 28" fill="none">
+      <rect width="28" height="28" rx="8" fill="url(#lg)"/>
+      <polygon points="11,8 22,14 11,20" fill="white"/>
+      <defs><linearGradient id="lg" x1="0" y1="0" x2="28" y2="28">
+        <stop stop-color="#e8394a"/><stop offset="1" stop-color="#ff8c00"/>
+      </linearGradient></defs>
+    </svg>
+    <span>VideoGet</span>
+  </div>
+  <div class="tagline">Sign in to continue</div>
+  {% if error %}<div class="err">{{ error }}</div>{% endif %}
+  <div class="field">
+    <label>Username</label>
+    <input type="text" name="username" placeholder="admin" autofocus required autocomplete="username">
+  </div>
+  <div class="field">
+    <label>Password</label>
+    <input type="password" name="password" placeholder="••••••••" required autocomplete="current-password">
+  </div>
+  <button type="submit">Sign In</button>
+</form>
+</body></html>"""
 
 
 @app.route("/login", methods=["GET", "POST"])
