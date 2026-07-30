@@ -1440,15 +1440,15 @@ def download():
                 "progress_hooks": [make_dl_hook(dl_id)],
                 "postprocessor_hooks": [make_pp_hook(dl_id)],
                 "quiet": True,
-                "concurrent_fragment_downloads": 8,
+                "concurrent_fragment_downloads": 2,
                 "retries": 15,
                 "fragment_retries": 15,
                 "extractor_retries": 5,
                 "file_access_retries": 5,
                 "retry_sleep_functions": {"http": lambda n: min(4 ** n, 60)},
                 "socket_timeout": 60,
-                "buffersize": 1024 * 256,
-                "http_chunk_size": 1024 * 1024 * 10,
+                "buffersize": 1024 * 64,
+                "http_chunk_size": 1024 * 1024 * 2,
                 "http_headers": {
                     "User-Agent": (
                         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
