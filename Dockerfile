@@ -11,7 +11,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY downloader.py .
-RUN mkdir -p downloads
+RUN mkdir -p /downloads
 
 ENV SERVER_MODE=1
 ENV PORT=7891

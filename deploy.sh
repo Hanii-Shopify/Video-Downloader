@@ -49,12 +49,12 @@ services:
     ports:
       - "7891:7891"
     volumes:
-      - ./downloads:/app/downloads
+      - ./downloads:/downloads
     environment:
       - SERVER_MODE=1
       - AUTH_USER=${AUTH_USER}
       - AUTH_PASS=${AUTH_PASS}
-      - DOWNLOAD_DIR=/app/downloads
+      - DOWNLOAD_DIR=/downloads
 EOF
 
 # ── 5. Copy source & build image ──

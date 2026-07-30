@@ -7,9 +7,9 @@ services:
     ports:
       - "7891:7891"
     volumes:
-      - ./downloads:/app/downloads   # downloaded files persist here
+      - ./downloads:/downloads       # downloaded files persist here
     environment:
       - SERVER_MODE=1
       - AUTH_USER=admin              # change this
       - AUTH_PASS=changeme           # change this
-      - DOWNLOAD_DIR=/app/downloads
+      - DOWNLOAD_DIR=/downloads
