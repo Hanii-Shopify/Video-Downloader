@@ -564,6 +564,7 @@ a{color:inherit;text-decoration:none}
   <!-- URL bar -->
   <div id="urlBar">
     <input id="urlInput" type="text" placeholder="Paste video or playlist URL here…"
+      autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
       onkeydown="if(event.key==='Enter')fetchInfo()"
       onpaste="handlePaste(event)"/>
     <button class="pill-btn pill-ghost" id="pasteBtn" onclick="pasteAndFetch()" style="padding:9px 16px" title="Click then press Ctrl+V / Cmd+V">
