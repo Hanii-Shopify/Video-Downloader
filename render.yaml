@@ -2,7 +2,7 @@ services:
   - type: web
     name: video-downloader
     runtime: docker
-    plan: starter
+    plan: free
     dockerfilePath: ./Dockerfile
     envVars:
       - key: SERVER_MODE
