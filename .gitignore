@@ -5,3 +5,4 @@ downloads/
 .env
 .video_downloader_settings.json
 .DS_Store
+cookies.txt
