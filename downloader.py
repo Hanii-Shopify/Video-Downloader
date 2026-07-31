@@ -1,7 +1,6 @@
 import os
 import re
 import json
-import queue
 import secrets
 import threading
 import webbrowser
@@ -28,8 +27,29 @@ if SERVER_MODE:
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
 SETTINGS_FILE = Path.home() / ".video_downloader_settings.json"
-_pq: queue.Queue = queue.Queue()
 _cancel = threading.Event()
+
+# ── Progress state (polled by the client instead of pushed via SSE, which
+#    requires a long-lived connection that's fragile behind proxies/restarts) ──
+_progress_lock = threading.Lock()
+_progress_state = {"entries": {}, "all_done": True}
+
+
+def _reset_progress():
+    with _progress_lock:
+        _progress_state["entries"] = {}
+        _progress_state["all_done"] = False
+
+
+def _set_entry(dl_id, **fields):
+    with _progress_lock:
+        entry = _progress_state["entries"].setdefault(dl_id, {})
+        entry.update(fields)
+
+
+def _mark_all_done():
+    with _progress_lock:
+        _progress_state["all_done"] = True
 
 
 LOGIN_HTML = """<!DOCTYPE html>
@@ -722,7 +742,9 @@ let Q = 'best', F = 'mp4';
 let savePath = {{ last_dir|tojson }};
 let videoData = null;
 let fpPath    = savePath;
-let evtSrc    = null;
+let progressTimer = null;
+let seenActive  = new Set();
+let seenFinal   = new Set();
 let allSelected = true;
 let sSingleDone = false; // true after single video successfully downloaded
 
@@ -972,36 +994,48 @@ function downloadPlaylist(){
 
 // ── Start download ──
 function startDownload(entries){
-  if(evtSrc){ evtSrc.close(); evtSrc=null; }
+  if(progressTimer){ clearInterval(progressTimer); progressTimer=null; }
+  seenActive.clear();
+  seenFinal.clear();
 
   fetch('/download',{
     method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({entries, quality:Q, out_fmt:F, savedir:savePath})
   });
 
-  evtSrc = new EventSource('/progress');
-  evtSrc.onmessage = e => {
-    const d = JSON.parse(e.data);
-    const id = d.dl_id;
-    if(d.type==='start'){
-      setSingleOverlay(id,'downloading');
-      setPlStatus(id,'downloading',0,'','');
-    } else if(d.type==='progress'){
-      updateProgress(id, d.pct, d.speed, d.eta);
-    } else if(d.type==='done'){
-      setSingleOverlay(id,'done', d.filepath||'');
-      setPlStatus(id,'done',100,'','', d.filepath||'');
-    } else if(d.type==='error'){
-      setSingleOverlay(id,'idle');
-      setPlStatus(id,'error',0,d.msg,'','');
-    } else if(d.type==='cancelled'){
-      setSingleOverlay(id,'idle');
-      setPlStatus(id,'error',0,'Cancelled','','');
-    } else if(d.type==='all_done'){
-      evtSrc.close(); evtSrc=null;
+  pollProgress();
+  progressTimer = setInterval(pollProgress, 1000);
+}
+
+function pollProgress(){
+  fetch('/progress').then(r=>r.json()).then(d=>{
+    for(const [id, e] of Object.entries(d.entries||{})){
+      if(e.status==='downloading'){
+        if(!seenActive.has(id)){
+          seenActive.add(id);
+          setSingleOverlay(id,'downloading');
+          setPlStatus(id,'downloading',0,'','');
+        }
+        updateProgress(id, e.pct||0, e.speed||'', e.eta||'');
+      } else if(e.status==='done' && !seenFinal.has(id)){
+        seenFinal.add(id);
+        setSingleOverlay(id,'done', e.filepath||'');
+        setPlStatus(id,'done',100,'','', e.filepath||'');
+      } else if(e.status==='error' && !seenFinal.has(id)){
+        seenFinal.add(id);
+        setSingleOverlay(id,'idle');
+        setPlStatus(id,'error',0,e.msg||'','','');
+      } else if(e.status==='cancelled' && !seenFinal.has(id)){
+        seenFinal.add(id);
+        setSingleOverlay(id,'idle');
+        setPlStatus(id,'error',0,'Cancelled','','');
+      }
+    }
+    if(d.all_done && progressTimer){
+      clearInterval(progressTimer); progressTimer=null;
       restoreAfterDownload();
     }
-  };
+  }).catch(()=>{});
 }
 
 function previewSingleVideo(){
@@ -1376,6 +1410,7 @@ def download():
     s["last_dir"] = savedir
     save_settings(s)
     _cancel.clear()
+    _reset_progress()
 
     def run():
         is_audio = quality == "audio" or out_fmt == "mp3"
@@ -1384,11 +1419,12 @@ def download():
 
         for entry in entries:
             if _cancel.is_set():
-                _pq.put({"type": "cancelled", "dl_id": entry["id"]})
+                _set_entry(entry["id"], status="cancelled")
                 break
 
             dl_id = entry["id"]
-            _pq.put({"type": "start", "dl_id": dl_id, "title": entry.get("title", "")})
+            _set_entry(dl_id, status="downloading", title=entry.get("title", ""),
+                       pct=0, speed="", eta="")
 
             # Tracks the final filepath after all postprocessing
             final_file = [None]
@@ -1406,11 +1442,11 @@ def download():
                         pct  = round(dl / tot * 100, 1) if tot else 0
                         spd_s = (f"{spd/1024/1024:.1f} MB/s" if spd >= 1024*1024
                                  else f"{spd/1024:.0f} KB/s") if spd else ""
-                        _pq.put({"type": "progress", "dl_id": did,
-                                 "pct": pct, "speed": spd_s, "eta": f"{eta}s" if eta else ""})
+                        _set_entry(did, status="downloading", pct=pct, speed=spd_s,
+                                   eta=f"{eta}s" if eta else "")
                     elif st == "finished":
-                        _pq.put({"type": "progress", "dl_id": did,
-                                 "pct": 99, "speed": "", "eta": "Processing…"})
+                        _set_entry(did, status="downloading", pct=99, speed="",
+                                   eta="Processing…")
                 return hook
 
             def make_pp_hook(did):
@@ -1496,18 +1532,18 @@ def download():
 
                 if not _cancel.is_set():
                     fp = final_file[0] or ""
-                    _pq.put({"type": "done", "dl_id": dl_id, "filepath": fp})
+                    _set_entry(dl_id, status="done", filepath=fp)
 
             except yt_dlp.utils.DownloadError as e:
                 if _cancel.is_set():
-                    _pq.put({"type": "cancelled", "dl_id": dl_id})
+                    _set_entry(dl_id, status="cancelled")
                     break
                 clean = re.sub(r"\x1b\[[0-9;]*m", "", str(e))
-                _pq.put({"type": "error", "dl_id": dl_id, "msg": clean[:300]})
+                _set_entry(dl_id, status="error", msg=clean[:300])
             except Exception as e:
-                _pq.put({"type": "error", "dl_id": dl_id, "msg": str(e)[:300]})
+                _set_entry(dl_id, status="error", msg=str(e)[:300])
 
-        _pq.put({"type": "all_done"})
+        _mark_all_done()
 
     threading.Thread(target=run, daemon=True).start()
     return jsonify({"ok": True})
@@ -1516,17 +1552,8 @@ def download():
 @app.route("/progress")
 @require_auth
 def progress():
-    def generate():
-        while True:
-            try:
-                item = _pq.get(timeout=30)
-                yield f"data: {json.dumps(item)}\n\n"
-                if item["type"] == "all_done":
-                    break
-            except queue.Empty:
-                yield 'data: {"type":"ping"}\n\n'
-    return Response(generate(), mimetype="text/event-stream",
-                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    with _progress_lock:
+        return jsonify(_progress_state)
 
 
 @app.route("/cancel", methods=["POST"])
