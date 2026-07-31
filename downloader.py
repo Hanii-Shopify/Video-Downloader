@@ -23,6 +23,15 @@ DOWNLOAD_DIR = os.getenv("DOWNLOAD_DIR", "./downloads" if SERVER_MODE else str(P
 AUTH_USER    = os.getenv("AUTH_USER", "")
 AUTH_PASS    = os.getenv("AUTH_PASS", "")
 
+# ── Optional YouTube cookies (Netscape format) for age/bot-check-gated videos ──
+COOKIE_FILE = os.getenv("COOKIE_FILE", "")
+
+
+def _cookie_opts():
+    if COOKIE_FILE and os.path.isfile(COOKIE_FILE):
+        return {"cookiefile": COOKIE_FILE}
+    return {}
+
 if SERVER_MODE:
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
@@ -1316,6 +1325,7 @@ def info():
         "socket_timeout": 15,
         "ignoreerrors": True,
         "lazy_playlist": True,
+        **_cookie_opts(),
     }
     full_opts = {
         "quiet": True,
@@ -1323,6 +1333,7 @@ def info():
         "skip_download": True,
         "socket_timeout": 30,
         "ignoreerrors": True,
+        **_cookie_opts(),
         "http_headers": {
             "User-Agent": (
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -1485,6 +1496,7 @@ def download():
                 "socket_timeout": 60,
                 "buffersize": 1024 * 64,
                 "http_chunk_size": 1024 * 1024 * 2,
+                **_cookie_opts(),
                 "http_headers": {
                     "User-Agent": (
                         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -1624,8 +1636,10 @@ def preview_stream():
             "-o", "-",
             "-f", "18/best[height<=480][vcodec!=none][acodec!=none]/best[height<=480]/best",
             "--no-playlist", "-q", "--no-warnings",
-            url,
         ]
+        if COOKIE_FILE and os.path.isfile(COOKIE_FILE):
+            cmd += ["--cookies", COOKIE_FILE]
+        cmd.append(url)
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
             while True:
