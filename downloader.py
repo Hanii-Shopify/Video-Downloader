@@ -6,6 +6,9 @@ import threading
 import webbrowser
 import uuid
 import time
+import shutil
+import subprocess
+from urllib.parse import urlsplit, parse_qs
 from datetime import timedelta
 from pathlib import Path
 from functools import wraps
@@ -33,6 +36,47 @@ def _cookie_opts():
         return {"cookiefile": COOKIE_FILE}
     return {}
 
+def _runtime_opts():
+    # Deno first; Node is a fallback when installed and supported by yt-dlp.
+    runtimes = {}
+    for name in ("deno", "node"):
+        path = shutil.which(name)
+        if path:
+            runtimes[name] = {"path": path}
+    return {"js_runtimes": runtimes}
+
+
+def _validate_url(url):
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return "Enter a valid HTTP or HTTPS video URL."
+        host = parsed.hostname.lower()
+        video_id = None
+        if host in ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"):
+            if parsed.path == "/watch":
+                video_id = parse_qs(parsed.query).get("v", [None])[0]
+            elif parsed.path.startswith(("/shorts/", "/live/", "/embed/")):
+                video_id = parsed.path.split("/")[2]
+        elif host == "youtu.be":
+            video_id = parsed.path.strip("/")
+        if video_id is not None and not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+            return "Invalid YouTube video ID. Copy the original link again."
+    except ValueError:
+        return "Invalid video URL."
+    return None
+
+
+def _runtime_version(name):
+    path = shutil.which(name)
+    if not path:
+        return None
+    try:
+        return subprocess.check_output([path, "--version"], text=True, timeout=5).splitlines()[0]
+    except (OSError, subprocess.SubprocessError, IndexError):
+        return None
+
+
 # Bounded recovery: never repeatedly hammer an upstream rate limit.
 _cooldown_until = 0.0
 
@@ -43,6 +87,8 @@ def _temporary(message):
     return bool(re.search(r'failed to extract any player response|timed? out|timeout|connection reset|temporary failure|\b50[234]\b', str(message), re.I))
 
 def _friendly_error(message):
+    if re.search(r"\b403\b|forbidden", str(message), re.I):
+        return "Source refused access (HTTP 403). Check runtime diagnostics; retry later or test locally."
     if _rate_limited(message):
         return 'Source rate limit reached. Wait before retrying.'
     if re.search(r'failed to extract any player response', str(message), re.I):
@@ -1386,6 +1432,10 @@ def info():
     if not url:
         return jsonify({"error": "No URL"}), 400
 
+    invalid = _validate_url(url)
+    if invalid:
+        return jsonify({"error": invalid}), 400
+
     flat_opts = {
         "quiet": True,
         "no_warnings": False,
@@ -1395,7 +1445,7 @@ def info():
         "ignoreerrors": False,
         "lazy_playlist": False,
         **_cookie_opts(),
-        **({"js_runtimes": {"node": {}}} if SERVER_MODE else {}),
+        **_runtime_opts(),
     }
     full_opts = {
         "quiet": True,
@@ -1403,9 +1453,9 @@ def info():
         "skip_download": True,
         "socket_timeout": 30,
         "ignoreerrors": False,
-        "extractor_retries": 3,
+        "extractor_retries": 1,
         **_cookie_opts(),
-        **({"js_runtimes": {"node": {}}} if SERVER_MODE else {}),
+        **_runtime_opts(),
         "http_headers": {
             "User-Agent": (
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -1419,7 +1469,7 @@ def info():
         try:
             data = _extract(url, flat_opts)
         except yt_dlp.utils.DownloadError as exc:
-            if _rate_limited(exc) or _temporary(exc):
+            if _rate_limited(exc) or _temporary(exc) or re.search(r"\b403\b|forbidden", str(exc), re.I):
                 raise
             data = None
 
@@ -1584,7 +1634,7 @@ def download():
                 "socket_timeout": 60,
                 "buffersize": 1024 * 64,
                 **_cookie_opts(),
-                **({"js_runtimes": {"node": {}}} if SERVER_MODE else {}),
+                **_runtime_opts(),
                 "http_headers": {
                     "User-Agent": (
                         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -1665,7 +1715,14 @@ def download():
 def diagnostics():
     import shutil
     from yt_dlp.version import __version__
-    return jsonify({"yt_dlp": __version__, "node": bool(shutil.which("node")),
+    from importlib.metadata import version, PackageNotFoundError
+    try:
+        ejs = version("yt-dlp-ejs")
+    except PackageNotFoundError:
+        ejs = None
+    return jsonify({"release": "V4", "yt_dlp": __version__, "node": bool(shutil.which("node")),
+                    "deno": _runtime_version("deno"), "node_version": _runtime_version("node"),
+                    "ejs_version": ejs, "configured_runtimes": list(_runtime_opts()["js_runtimes"]),
                     "ffmpeg": bool(shutil.which("ffmpeg")), "server_mode": SERVER_MODE,
                     "cooldown_seconds": max(0, int(_cooldown_until-time.monotonic()))})
 
@@ -1747,8 +1804,8 @@ def preview_stream():
             "-f", "18/best[height<=480][vcodec!=none][acodec!=none]/best[height<=480]/best",
             "--no-playlist", "-q", "--no-warnings",
         ]
-        if SERVER_MODE:
-            cmd += ["--js-runtimes", "node"]
+        for runtime, config in _runtime_opts()["js_runtimes"].items():
+            cmd += ["--js-runtimes", runtime + ":" + config["path"]]
         if COOKIE_FILE and os.path.isfile(COOKIE_FILE):
             cmd += ["--cookies", COOKIE_FILE]
         cmd.append(url)
