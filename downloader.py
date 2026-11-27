@@ -5,6 +5,7 @@ import secrets
 import threading
 import webbrowser
 import uuid
+import time
 from datetime import timedelta
 from pathlib import Path
 from functools import wraps
@@ -32,6 +33,49 @@ def _cookie_opts():
         return {"cookiefile": COOKIE_FILE}
     return {}
 
+# Bounded recovery: never repeatedly hammer an upstream rate limit.
+_cooldown_until = 0.0
+
+def _rate_limited(message):
+    return bool(re.search(r'\b429\b|too many requests|rate.limit', str(message), re.I))
+
+def _temporary(message):
+    return bool(re.search(r'failed to extract any player response|timed? out|timeout|connection reset|temporary failure|\b50[234]\b', str(message), re.I))
+
+def _friendly_error(message):
+    if _rate_limited(message):
+        return 'Source rate limit reached. Wait before retrying.'
+    if re.search(r'failed to extract any player response', str(message), re.I):
+        return 'YouTube player unavailable. Retry later; check extractor version and hosting logs.'
+    return re.sub(r"\x1b\[[0-9;]*m", "", str(message))[:220]
+
+def _with_recovery(operation, on_retry=lambda seconds: None, cancel=None):
+    global _cooldown_until
+    if time.monotonic() < _cooldown_until:
+        raise yt_dlp.utils.DownloadError('Source rate limit cooldown active')
+    for attempt in range(3):
+        try:
+            return operation()
+        except yt_dlp.utils.DownloadError as exc:
+            if _rate_limited(exc):
+                _cooldown_until = time.monotonic() + 120
+                raise
+            if attempt == 2 or not _temporary(exc) or (cancel and cancel.is_set()):
+                raise
+            delay = 3 * (2 ** attempt)
+            on_retry(delay)
+            if cancel:
+                if cancel.wait(delay):
+                    raise yt_dlp.utils.DownloadError('Cancelled')
+            else:
+                time.sleep(delay)
+
+def _extract(url, opts):
+    def operation():
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            return ydl.extract_info(url, download=False)
+    return _with_recovery(operation)
+
 if SERVER_MODE:
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
@@ -44,12 +88,6 @@ _progress_lock = threading.Lock()
 _progress_state = {"entries": {}, "all_done": True}
 
 
-def _reset_progress():
-    with _progress_lock:
-        _progress_state["entries"] = {}
-        _progress_state["all_done"] = False
-
-
 def _set_entry(dl_id, **fields):
     with _progress_lock:
         entry = _progress_state["entries"].setdefault(dl_id, {})
@@ -59,6 +97,18 @@ def _set_entry(dl_id, **fields):
 def _mark_all_done():
     with _progress_lock:
         _progress_state["all_done"] = True
+
+
+def _try_start_download():
+    """Atomically claim the download slot. Returns False if a download is
+    already running, so callers can reject the duplicate request instead of
+    racing a second yt-dlp process against the same output file."""
+    with _progress_lock:
+        if not _progress_state["all_done"]:
+            return False
+        _progress_state["entries"] = {}
+        _progress_state["all_done"] = False
+        return True
 
 
 LOGIN_HTML = """<!DOCTYPE html>
@@ -404,7 +454,7 @@ a{color:inherit;text-decoration:none}
 .mini-bar-fill{height:100%;background:var(--red);transition:width .3s ease;width:0%}
 .mini-pct{font-size:0.75rem;color:var(--sub)}
 .mini-done{display:flex;align-items:center;gap:6px;font-size:0.8rem;color:var(--green);font-weight:700}
-.mini-err{font-size:0.75rem;color:var(--red)}
+.mini-err{font-size:0.75rem;color:var(--red);overflow-wrap:anywhere;max-width:240px}
 .mini-play{
   background:var(--green);color:#000;border:none;border-radius:20px;
   font-size:0.75rem;font-weight:800;padding:4px 12px;cursor:pointer;
@@ -752,6 +802,9 @@ let savePath = {{ last_dir|tojson }};
 let videoData = null;
 let fpPath    = savePath;
 let progressTimer = null;
+let lastEntries = [];
+let failedIds = new Set();
+let polling = false;
 let seenActive  = new Set();
 let seenFinal   = new Set();
 let allSelected = true;
@@ -1002,22 +1055,30 @@ function downloadPlaylist(){
 }
 
 // ── Start download ──
-function startDownload(entries){
+async function startDownload(entries){
   if(progressTimer){ clearInterval(progressTimer); progressTimer=null; }
   seenActive.clear();
   seenFinal.clear();
+  lastEntries = entries;
+  failedIds.clear();
 
-  fetch('/download',{
+  try {
+  const response = await fetch('/download',{
     method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({entries, quality:Q, out_fmt:F, savedir:savePath})
   });
 
+  const result = await response.json();
+  if(!response.ok || !result.ok) throw new Error(result.error || "Download could not start");
+  progressTimer = setInterval(pollProgress, 750);
   pollProgress();
-  progressTimer = setInterval(pollProgress, 1000);
+  } catch(e){ restoreAfterDownload(); alert(e.message); }
 }
 
 function pollProgress(){
-  fetch('/progress').then(r=>r.json()).then(d=>{
+  if(polling) return;
+  polling = true;
+  fetch('/progress',{cache:'no-store'}).then(r=>r.json()).then(d=>{
     for(const [id, e] of Object.entries(d.entries||{})){
       if(e.status==='downloading'){
         if(!seenActive.has(id)){
@@ -1025,15 +1086,17 @@ function pollProgress(){
           setSingleOverlay(id,'downloading');
           setPlStatus(id,'downloading',0,'','');
         }
-        updateProgress(id, e.pct||0, e.speed||'', e.eta||'');
+        updateProgress(id, e.pct||0, [e.speed,e.size].filter(Boolean).join(' · '), e.eta||'');
       } else if(e.status==='done' && !seenFinal.has(id)){
         seenFinal.add(id);
         setSingleOverlay(id,'done', e.filepath||'');
         setPlStatus(id,'done',100,'','', e.filepath||'');
       } else if(e.status==='error' && !seenFinal.has(id)){
         seenFinal.add(id);
+        failedIds.add(id);
         setSingleOverlay(id,'idle');
         setPlStatus(id,'error',0,e.msg||'','','');
+        if(videoData && videoData.id===id) alert(e.msg||'Download failed');
       } else if(e.status==='cancelled' && !seenFinal.has(id)){
         seenFinal.add(id);
         setSingleOverlay(id,'idle');
@@ -1044,7 +1107,13 @@ function pollProgress(){
       clearInterval(progressTimer); progressTimer=null;
       restoreAfterDownload();
     }
-  }).catch(()=>{});
+  }).catch(()=>{}).finally(()=>{polling=false;});
+}
+
+function retryFailed(){
+  if(progressTimer) return;
+  const entries=lastEntries.filter(e=>failedIds.has(e.id));
+  if(entries.length) startDownload(entries);
 }
 
 function previewSingleVideo(){
@@ -1130,7 +1199,7 @@ function setPlStatus(id, state, pct, speed, eta, filepath){
     if(done) done.classList.remove('active');
     statEl.innerHTML=`<div class="mini-prog">
       <div class="mini-bar-wrap"><div class="mini-bar-fill" id="mb-${id}" style="width:${pct}%"></div></div>
-      <div class="mini-pct">${Math.round(pct)}% ${speed?'· '+speed:''}</div>
+      <div class="mini-pct">${Math.round(pct)}% ${speed?'· '+esc(speed):''} ${eta?'· '+esc(eta):''}</div>
     </div>`;
   } else if(state==='done'){
     if(ov)   ov.classList.remove('active');
@@ -1145,7 +1214,7 @@ function setPlStatus(id, state, pct, speed, eta, filepath){
     </div>`;
   } else if(state==='error'){
     if(ov) ov.classList.remove('active');
-    statEl.innerHTML=`<div class="mini-err">Failed: ${esc(speed||'Error')}</div>`;
+    statEl.innerHTML=`<div class="mini-err">Failed: ${esc(speed||'Error')}</div><button class="mini-play" onclick="retryFailed()">Retry failed</button>`;
   }
 }
 
@@ -1319,21 +1388,24 @@ def info():
 
     flat_opts = {
         "quiet": True,
-        "no_warnings": True,
+        "no_warnings": False,
         "extract_flat": True,       # fast mode — good for playlists
         "skip_download": True,
         "socket_timeout": 15,
-        "ignoreerrors": True,
-        "lazy_playlist": True,
+        "ignoreerrors": False,
+        "lazy_playlist": False,
         **_cookie_opts(),
+        **({"js_runtimes": {"node": {}}} if SERVER_MODE else {}),
     }
     full_opts = {
         "quiet": True,
-        "no_warnings": True,
+        "no_warnings": False,
         "skip_download": True,
         "socket_timeout": 30,
-        "ignoreerrors": True,
+        "ignoreerrors": False,
+        "extractor_retries": 3,
         **_cookie_opts(),
+        **({"js_runtimes": {"node": {}}} if SERVER_MODE else {}),
         "http_headers": {
             "User-Agent": (
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -1344,8 +1416,12 @@ def info():
     }
 
     try:
-        with yt_dlp.YoutubeDL(flat_opts) as ydl:
-            data = ydl.extract_info(url, download=False)
+        try:
+            data = _extract(url, flat_opts)
+        except yt_dlp.utils.DownloadError as exc:
+            if _rate_limited(exc) or _temporary(exc):
+                raise
+            data = None
 
         # Some extractors (bilibili.tv, etc.) return incomplete data under extract_flat.
         # Detect this and retry with a full extraction.
@@ -1355,8 +1431,7 @@ def info():
             or (not data.get("entries") and not data.get("title") and not data.get("id"))
         )
         if needs_full:
-            with yt_dlp.YoutubeDL(full_opts) as ydl:
-                data = ydl.extract_info(url, download=False)
+            data = _extract(url, full_opts)
 
         if data is None:
             return jsonify({"error": "Could not fetch video info"}), 400
@@ -1371,7 +1446,7 @@ def info():
                          or (f"https://i.ytimg.com/vi/{vid_id}/mqdefault.jpg" if vid_id else ""))
                 entries.append({
                     "id": str(uuid.uuid4()),
-                    "url": e.get("url") or e.get("webpage_url", url),
+                    "url": e.get("webpage_url") or e.get("url") or url,
                     "title": e.get("title", "Unknown"),
                     "duration": e.get("duration"),
                     "thumbnail": thumb,
@@ -1401,7 +1476,8 @@ def info():
 
     except Exception as e:
         clean = re.sub(r"\x1b\[[0-9;]*m", "", str(e))
-        return jsonify({"error": clean[:300]}), 400
+        app.logger.warning("Extraction failed: %s", clean)
+        return jsonify({"error": _friendly_error(clean)}), 400
 
 
 @app.route("/download", methods=["POST"])
@@ -1416,12 +1492,14 @@ def download():
     if not entries:
         return jsonify({"error": "No entries"}), 400
 
+    if not _try_start_download():
+        return jsonify({"error": "A download is already in progress"}), 409
+
     os.makedirs(savedir, exist_ok=True)
     s = load_settings()
     s["last_dir"] = savedir
     save_settings(s)
     _cancel.clear()
-    _reset_progress()
 
     def run():
         is_audio = quality == "audio" or out_fmt == "mp3"
@@ -1431,14 +1509,15 @@ def download():
         for entry in entries:
             if _cancel.is_set():
                 _set_entry(entry["id"], status="cancelled")
-                break
+                continue
 
             dl_id = entry["id"]
             _set_entry(dl_id, status="downloading", title=entry.get("title", ""),
-                       pct=0, speed="", eta="")
+                       pct=0, speed="Connecting…", eta="")
 
             # Tracks the final filepath after all postprocessing
             final_file = [None]
+            samples = {}
 
             def make_dl_hook(did):
                 def hook(d):
@@ -1448,16 +1527,23 @@ def download():
                     if st == "downloading":
                         dl   = d.get("downloaded_bytes", 0)
                         tot  = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-                        spd  = d.get("speed") or 0
+                        now = time.monotonic()
+                        key = d.get("filename", "")
+                        previous = samples.get(key)
+                        spd = d.get("speed") or 0
+                        if not spd and previous and now > previous[0]:
+                            spd = max(0, (dl - previous[1]) / (now - previous[0]))
+                        samples[key] = (now, dl)
                         eta  = d.get("eta") or 0
                         pct  = round(dl / tot * 100, 1) if tot else 0
                         spd_s = (f"{spd/1024/1024:.1f} MB/s" if spd >= 1024*1024
-                                 else f"{spd/1024:.0f} KB/s") if spd else ""
-                        _set_entry(did, status="downloading", pct=pct, speed=spd_s,
+                                 else f"{spd/1024:.0f} KB/s") if spd else "Calculating speed…"
+                        _set_entry(did, status="downloading", pct=min(99, pct), speed=spd_s,
+                                   size=f"{dl/1048576:.1f} MB" + (f" / {tot/1048576:.1f} MB" if tot else ""),
                                    eta=f"{eta}s" if eta else "")
                     elif st == "finished":
-                        _set_entry(did, status="downloading", pct=99, speed="",
-                                   eta="Processing…")
+                        _set_entry(did, status="downloading", pct=99, speed="Processing…",
+                                   eta="")
                 return hook
 
             def make_pp_hook(did):
@@ -1487,16 +1573,18 @@ def download():
                 "progress_hooks": [make_dl_hook(dl_id)],
                 "postprocessor_hooks": [make_pp_hook(dl_id)],
                 "quiet": True,
-                "concurrent_fragment_downloads": 2,
-                "retries": 15,
-                "fragment_retries": 15,
-                "extractor_retries": 5,
+                "concurrent_fragment_downloads": max(1, min(8, int(os.getenv("FRAGMENT_CONNECTIONS", "4")))),
+                "continuedl": True,
+                "skip_unavailable_fragments": False,
+                "retries": 2,
+                "fragment_retries": 3,
+                "extractor_retries": 1,
                 "file_access_retries": 5,
-                "retry_sleep_functions": {"http": lambda n: min(4 ** n, 60)},
+                "retry_sleep_functions": {"http": lambda n: min(2 ** n, 10)},
                 "socket_timeout": 60,
                 "buffersize": 1024 * 64,
-                "http_chunk_size": 1024 * 1024 * 2,
                 **_cookie_opts(),
+                **({"js_runtimes": {"node": {}}} if SERVER_MODE else {}),
                 "http_headers": {
                     "User-Agent": (
                         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -1527,8 +1615,10 @@ def download():
                 pre_files = set()
 
             try:
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    ydl.download([entry["url"]])
+                def operation():
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        return ydl.download([entry["url"]])
+                _with_recovery(operation, lambda seconds: _set_entry(dl_id, speed=f"Retrying in {seconds}s", eta=""), _cancel)
 
                 # Fallback: if postprocessor hook didn't capture the path, find the newest new file
                 if not final_file[0]:
@@ -1544,28 +1634,48 @@ def download():
 
                 if not _cancel.is_set():
                     fp = final_file[0] or ""
-                    _set_entry(dl_id, status="done", filepath=fp)
+                    if not fp or not os.path.isfile(fp):
+                        raise RuntimeError("Download finished without a verified output file")
+                    _set_entry(dl_id, status="done", pct=100, filepath=fp)
+                else:
+                    _set_entry(dl_id, status="cancelled")
 
             except yt_dlp.utils.DownloadError as e:
                 if _cancel.is_set():
                     _set_entry(dl_id, status="cancelled")
-                    break
+                    continue
                 clean = re.sub(r"\x1b\[[0-9;]*m", "", str(e))
-                _set_entry(dl_id, status="error", msg=clean[:300])
+                app.logger.warning("Download failed: %s", clean)
+                _set_entry(dl_id, status="error", msg=_friendly_error(clean))
             except Exception as e:
                 _set_entry(dl_id, status="error", msg=str(e)[:300])
 
-        _mark_all_done()
 
-    threading.Thread(target=run, daemon=True).start()
+    def guarded_run():
+        try:
+            run()
+        finally:
+            _mark_all_done()
+    threading.Thread(target=guarded_run, daemon=True).start()
     return jsonify({"ok": True})
 
+
+@app.route("/diagnostics")
+@require_auth
+def diagnostics():
+    import shutil
+    from yt_dlp.version import __version__
+    return jsonify({"yt_dlp": __version__, "node": bool(shutil.which("node")),
+                    "ffmpeg": bool(shutil.which("ffmpeg")), "server_mode": SERVER_MODE,
+                    "cooldown_seconds": max(0, int(_cooldown_until-time.monotonic()))})
 
 @app.route("/progress")
 @require_auth
 def progress():
     with _progress_lock:
-        return jsonify(_progress_state)
+        response = jsonify(_progress_state)
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
 
 @app.route("/cancel", methods=["POST"])
@@ -1637,6 +1747,8 @@ def preview_stream():
             "-f", "18/best[height<=480][vcodec!=none][acodec!=none]/best[height<=480]/best",
             "--no-playlist", "-q", "--no-warnings",
         ]
+        if SERVER_MODE:
+            cmd += ["--js-runtimes", "node"]
         if COOKIE_FILE and os.path.isfile(COOKIE_FILE):
             cmd += ["--cookies", COOKIE_FILE]
         cmd.append(url)

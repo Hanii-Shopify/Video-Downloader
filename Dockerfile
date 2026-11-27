@@ -1,16 +1,16 @@
-FROM python:3.11-slim
+FROM python:3.11-slim-trixie
 
 # ffmpeg is required for merging/remuxing video+audio
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ffmpeg && \
+    apt-get install -y --no-install-recommends ffmpeg nodejs && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --upgrade --no-cache-dir -r requirements.txt
 
-COPY downloader.py .
+COPY downloader.py start-server.sh .
 RUN mkdir -p /downloads
 
 ENV SERVER_MODE=1
@@ -18,5 +18,5 @@ ENV PORT=7891
 
 EXPOSE ${PORT}
 
-# gunicorn: 4 workers, 10 min timeout (for long downloads)
-CMD sh -c "gunicorn --bind 0.0.0.0:${PORT} --workers 4 --timeout 600 --keep-alive 75 downloader:app"
+# gunicorn: 1 threaded worker, 10 min timeout (for long downloads)
+CMD ["sh", "start-server.sh"]
